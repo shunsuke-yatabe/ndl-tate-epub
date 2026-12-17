@@ -1,0 +1,11 @@
+{
+  "ocr_dir": "~/ndl/ocr",
+  "ocr_glob": "{pid}/*.xml",
+  "pdf_dir": "~/ndl/pdf",
+  "pdf_glob": "**/*{pid}*.pdf",
+  "books_tsv": "books.tsv",
+  "toc_dir": "_toc",
+  "out_dir": "epub",
+  "font": "/System/Library/Fonts/ヒラギノ明朝 ProN.ttc",
+  "watermark_patterns": ["山田\\s*太郎", "A1234567"]
+}

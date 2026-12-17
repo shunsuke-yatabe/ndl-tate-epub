@@ -1,0 +1,11 @@
+# 個人の設定・資料・出力は公開しない
+config.json
+books.tsv
+pids.txt
+_toc/
+epub/
+*.epub
+*.pdf
+*.xml
+__pycache__/
+.DS_Store
