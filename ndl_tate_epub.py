@@ -290,6 +290,29 @@ def load_page(f):
         F.append(dict(x=x, y=y, w=w, h=h))
     return W, H, L, F
 
+def load_page_json(f):
+    """古い NDLOCR-Lite の JSON 出力（柱・ノンブル・図版の区別が無い）を load_page と同じ形にする"""
+    d = json.load(open(f, encoding='utf-8'))
+    W, H = int(d['imginfo']['img_width']), int(d['imginfo']['img_height'])
+    R = []
+    for i, ln in enumerate(l for b in d['contents'] for l in b):
+        s = (ln.get('text') or '').strip()
+        if not s or wmark().search(s) or len(re.findall(r'\d', s)) >= 8 and not JPC.search(s): continue
+        xs = [q[0] for q in ln['boundingBox']]; ys = [q[1] for q in ln['boundingBox']]
+        x, y = min(xs), min(ys); w, h = max(xs) - x, max(ys) - y
+        R.append(dict(t='本文', s=s, x=x, y=y, w=w, h=h, o=i, v=h > w * 1.3 or (len(s) == 1 and h >= w)))
+    long_ = [l for l in R if len(l['s']) >= 10]
+    if len(long_) >= 4:                       # 版面の外（天・地の余白）にある短い行は柱かノンブル
+        vert = sum(l['v'] for l in long_) >= len(long_) / 2
+        if vert:
+            top = st.median(l['y'] for l in long_); bot = st.median(l['y'] + l['h'] for l in long_)
+            tol = 0.01 * H
+            R = [l for l in R if not (len(l['s']) <= 20 and (l['y'] + l['h'] < top - tol or l['y'] > bot + tol))]
+        else:
+            top = min(l['y'] for l in long_); bot = max(l['y'] + l['h'] for l in long_)
+            R = [l for l in R if not (len(l['s']) <= 20 and (l['y'] + l['h'] <= top or l['y'] >= bot))]
+    return W, H, R, []
+
 def jp_ratio(L):
     s = ''.join(l['s'] for l in L)
     return len(JPC.findall(s)) / max(1, len(re.sub(r'\s', '', s)))
@@ -347,7 +370,10 @@ def analyze(fr, W, H, L, F, book):
         top = near_min([l['y'] for l in body], 0.3 * cs)
         bot = near_max([l['y'] + l['h'] for l in body], 0.5 * cs)
         LB = book['colen'].get(G[0]['ntier'])
-        if LB and bot - top < 0.85 * LB and len(body) >= 3:
+        # 行末が地でそろっている（散文の行が下まで届いている）なら測り直さない。章の頭のページは天が下がっているので
+        # 列が短く見えるだけで、詩と判定されて行ごとに改行されてしまう
+        aligned = sum(1 for l in body if abs(l['y'] + l['h'] - bot) <= 0.5 * cs) >= 0.5 * len(body)
+        if LB and bot - top < 0.85 * LB and len(body) >= 3 and not aligned:
             bot = top + LB                       # 詩のページ: どの行も下まで届かない。本全体の字詰めで測る
         xs = [l['x'] for l in body]
         diffs = [a - b for a, b in zip(xs, xs[1:]) if 0 < a - b < 3 * st.median(l['w'] for l in body)]
@@ -386,11 +412,14 @@ def analyze(fr, W, H, L, F, book):
 
 # ---------------------------------------------------------------- 本全体
 def book_pages(pid):
-    xs = sorted(glob.glob(os.path.join(CFG['ocr_dir'], CFG['ocr_glob'].format(pid=pid))))
+    pat = os.path.join(CFG['ocr_dir'], CFG['ocr_glob'].format(pid=pid))
+    xs = sorted(glob.glob(pat))
+    if not xs and pat.endswith('.xml'):       # 古い NDLOCR-Lite は JSON しか出さない
+        xs = sorted(glob.glob(pat[:-4] + '.json'))
     P = []
     for f in xs:
-        fr = int(re.search(r'(\d+)\.xml$', f).group(1))
-        W, H, L, F = load_page(f)
+        fr = int(re.search(r'(\d+)\.(xml|json)$', f).group(1))
+        W, H, L, F = (load_page_json if f.endswith('.json') else load_page)(f)
         P.append(dict(fr=fr, W=W, H=H, L=L, F=F))
     return P
 
@@ -607,6 +636,18 @@ class Pdf:
             m = re.search(r'(\d+)-(\d+)\.pdf$', f)      # 分冊: ファイル名の末尾が「開始コマ-終了コマ」
             if m: self.files.append((int(m.group(1)), int(m.group(2)), f))
             else: self.files.append((1, 10 ** 6, f))      # 1冊が1ファイル
+        if len(self.files) > 1 and any(b == 10 ** 6 for a, b, f in self.files):
+            # 範囲の付いていない分冊（ブラウザが付けた「〜 (1).pdf」「〜_1.pdf」など）は、名前の順につないで
+            # ページ数から範囲を決める
+            def order(f):
+                b = os.path.basename(f); m1 = re.search(r' \((\d+)\)\.pdf$', b); m2 = re.search(r'_(\d+)\.pdf$', b)
+                return (0, 0, b) if not (m1 or m2) else (1, int(m1.group(1)), b) if m1 else (2, int(m2.group(1)), b)
+            fs = sorted({f for a, b, f in self.files}, key=order); self.files = []; a = 1
+            for f in fs:
+                r = subprocess.run(['pdfinfo', f], capture_output=True, text=True)
+                m = re.search(r'^Pages:\s+(\d+)', r.stdout, re.M)
+                if not m: continue
+                n = int(m.group(1)); self.files.append((a, a + n - 1, f)); a += n
         self.cache = {}
     def page(self, fr, dpi):
         for a, b, f in self.files:
@@ -643,36 +684,74 @@ def make_cover(pdf, title, auth, series, path, report):
     from PIL import Image, ImageDraw, ImageFont, ImageStat
     color = PALETTE[int(hashlib.md5((series or auth or title).encode()).hexdigest(), 16) % len(PALETTE)]
     CW, CH = 1200, 1700
-    photo = None
-    pth = pdf.page(1, 60) if pdf.files else None
-    if pth:
+    def is_chart(ph):
+        # 撮影用の色見本（カラーチャート）: 彩度の高い色がはっきり離れた色相で4つ以上、それぞれまとまった面積で写っている
+        hsv = ph.convert('RGB').resize((120, 170)).convert('HSV'); cnt = [0] * 12
+        for hh, ss, vv in hsv.getdata():
+            if ss > 100 and vv > 80: cnt[hh * 12 // 256] += 1
+        on = [c > 0.005 * 120 * 170 for c in cnt]
+        return sum(1 for k in range(12) if on[k] and not on[k - 1]) >= 4 if not all(on) else False
+    def grab(fr):
+        pth = pdf.page(fr, 60) if pdf.files else None
+        if not pth: return None
         im = Image.open(pth).convert('RGB'); w, h = im.size
-        # 背景（撮影台）の色: 右上の隅
-        bg = ImageStat.Stat(im.crop((int(w * .92), int(h * .03), int(w * .99), int(h * .15)))).mean
-        px = im.load()
+        # 背景（撮影台）の色: 右上の隅。右側に色見本・グレースケールが並んで写っていると右上が撮影台にならないので、
+        # 取れなければ左上の隅でもう一度。それでも取れなければ、撮影台の灰色に近い淡い色の表紙のために差の閾値を下げる
+        for thr in (45, 25):
+            for box in ((.92, .03, .99, .15), (.005, .01, .04, .06)):
+                bg = ImageStat.Stat(im.crop((int(w * box[0]), int(h * box[1]), int(w * box[2]), int(h * box[3])))).mean
+                ph = grab_bg(im, bg, thr)
+                if ph is not None: return ph
+        return None
+    def grab_bg(im, bg, thr):
+        w, h = im.size; px = im.load()
         def diff(x, y):
-            c = px[x, y]; return sum(abs(c[i] - bg[i]) for i in range(3)) > 45
+            c = px[x, y]; return sum(abs(c[i] - bg[i]) for i in range(3)) > thr
         ys = range(int(h * .08), int(h * .88), 6)
-        cols = [sum(diff(x, y) for y in ys) / len(ys) > 0.7 for x in range(0, int(w * .6))]
+        cols = [sum(diff(x, y) for y in ys) / len(ys) > 0.7 for x in range(0, w)]
         runs = []; a = None
         for x, c in enumerate(cols + [False]):
             if c and a is None: a = x
             if not c and a is not None: runs.append((a, x)); a = None
-        runs = [r for r in runs if r[1] - r[0] > w * .12]
-        if runs:
-            x0, x1 = runs[0]
-            xs = range(x0 + 5, x1 - 5, 6)
-            rows = [sum(diff(x, y) for x in xs) / len(xs) > 0.7 for y in range(int(h * .94))]
-            ry = [y for y, c in enumerate(rows) if c]
-            if ry:
-                y0, y1 = ry[0], ry[-1]
-                ar = (y1 - y0) / max(1, x1 - x0)
-                if 1.1 < ar < 1.8 and (x1 - x0) > w * .18:
-                    photo = im.crop((x0, y0, x1, y1))
+        # 表紙の枠線など数列だけ背景に近い色の列があると、表紙が細切れになって縦横比で落ちる。
+        # 切れ目が 6 列以内で、両側の列の平均色が近ければつなぐ（撮影台の暗い縁と表紙のように色が違えばつながない）
+        def colmean(x):
+            cs = [px[x, y] for y in ys]; return [sum(c[i] for c in cs) / len(cs) for i in range(3)]
+        def merge(rs, by_color):
+            out = []
+            for r in [r for r in rs if r[1] - r[0] > 4]:      # 枠線そのもの（数列の濃い線）は捨ててから
+                if out and r[0] - out[-1][1] <= 6:
+                    if not by_color:
+                        out[-1] = (out[-1][0], r[1]); continue
+                    a0 = colmean(max(out[-1][1] - 3, out[-1][0])); b0 = colmean(min(r[0] + 3, r[1] - 1))
+                    if sum(abs(a0[i] - b0[i]) for i in range(3)) < 40:
+                        out[-1] = (out[-1][0], r[1]); continue
+                out.append(r)
+            return [r for r in out if r[1] - r[0] > w * .12]
+        # 色でつないで取れなければ、色を見ずにつないでもう一度（枠と地の色が違う二色の表紙）
+        for cand in (merge(runs, True), merge(runs, False)):
+            for x0, x1 in cand:                                 # 左から順に。色見本が写っていれば飛ばす
+                if x0 >= w * .6: break
+                xs = range(x0 + 5, x1 - 5, 6)
+                rows = [sum(diff(x, y) for x in xs) / len(xs) > 0.7 for y in range(int(h * .94))]
+                ry = [y for y, c in enumerate(rows) if c]
+                if ry:
+                    y0, y1 = ry[0], ry[-1]
+                    ar = (y1 - y0) / max(1, x1 - x0)
+                    if 1.1 < ar < 1.8 and (x1 - x0) > w * .18:
+                        c = im.crop((x0, y0, x1, y1))
+                        if not is_chart(c): return c
+        return None
+    photo = None; pfr = 1
+    for fr in (1, 2, 3):                # 1コマ目が色見本だけのことがある
+        ph = grab(fr)
+        if ph is None: break
+        if is_chart(ph): continue
+        photo = ph; pfr = fr; break
     cov = Image.new('RGB', (CW, CH), color)
     if photo:
         photo = photo.resize((CW, CH))
-        cov.paste(photo, (0, 0)); report.append('表紙: 1コマ目の写真＋書名の帯')
+        cov.paste(photo, (0, 0)); report.append(f'表紙: {pfr}コマ目の写真＋書名の帯' + ('（1コマ目は色見本）' if pfr > 1 else ''))
     else:
         report.append('表紙: 写真が取れず文字だけ')
     d = ImageDraw.Draw(cov, 'RGBA')
