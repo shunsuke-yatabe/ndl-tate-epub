@@ -1,6 +1,6 @@
 {
   "ocr_dir": "~/ndl/ocr",
-  "ocr_glob": "{pid}/*.xml",
+  "ocr_glob": "{pid}/out/*.xml",
   "pdf_dir": "~/ndl/pdf",
   "pdf_glob": "**/*{pid}*.pdf",
   "books_tsv": "books.tsv",
